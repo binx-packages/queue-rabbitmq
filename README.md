@@ -61,7 +61,7 @@ RabbitMQ keeps messages, not a table of jobs: it can't look one up by the queue'
 
 **Counts cover the queues this program has used** (pushed to, served or cleared): AMQP can't list a server's queues. Jobs held by other programs show as ready to them, not running.
 
-**Needs a coordinator** (`queue.with_coord`, for example on Redis or PostgreSQL): unique jobs, rate limits, batches and running on one server only.
+**Needs a coordinator** (`store.with_coord(...)`, borrowing a Redis or PostgreSQL store's `coord`): unique jobs, rate limits, batches and running on one server only.
 
 **Answers Unavailable:** `queue.find`, `queue.list`, and retrying, cancelling or deleting one job by id (`queue.retry`, `queue.cancel`, `queue.delete`). Dead jobs wait in the queue `<queue>.dead`, where `queue.counts` counts them, `queue.clear(s, name, "dead")` empties it, and the management UI or a shovel can move them back.
 
@@ -93,7 +93,7 @@ RabbitMQ gives each message at least once. A job whose worker passes its time li
 | Failed jobs | The `failed_jobs` table in your database | A poison queue | The queue `<queue>.dead`, with the last error |
 | A stuck worker | Waits for RabbitMQ's consumer timeout (30 minutes) | The same | Given back after the job's own time limit |
 | Quorum queues | Optional | Optional | Always |
-| Unique jobs, rate limits, batches | Need the cache and the database | Your code | Need a coordinator (`queue.with_coord`) |
+| Unique jobs, rate limits, batches | Need the cache and the database | Your code | Need a coordinator (`store.with_coord(...)`) |
 
 ## Tests
 
