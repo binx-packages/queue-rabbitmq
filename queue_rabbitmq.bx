@@ -1,0 +1,695 @@
+/*
+  queue_rabbitmq: jobs for the BinX queue package, kept in RabbitMQ.
+
+    import queue
+    import queue_rabbitmq
+
+    let s = queue_rabbitmq.on_rabbitmq("amqp://shop:secret@127.0.0.1:5672/")?
+    queue.push(s, queue.job("send_receipt", "1043"))?
+
+  RabbitMQ is a message broker: it keeps messages on disk, gives each to
+  one receiver, and takes it back if that receiver's channel closes before
+  acknowledging it. It keeps no table of jobs, so this store passes
+  `queue.check_broker`, and answers what RabbitMQ can't do (looking a job
+  up, listing jobs) with Unavailable.
+
+  A queue is a quorum queue of the same name (after a prefix, if given):
+  replicated and written to disk. A job's body is JSON: the queue's fields,
+  and its own id, which stays the same when the job is tried again. Delays
+  wait in queues of fixed lengths (`<queue>.wait.<seconds>`) that hand
+  their messages back when the time is up; dead jobs go to `<queue>.dead`.
+*/
+
+import crypto
+import json
+import queue
+import rabbitmq
+import time
+
+// ================================================================ the store
+
+/*
+  The store on the RabbitMQ server at `url` (as the rabbitmq package reads
+  it: amqp://user:password@host:port/vhost, amqps:// for TLS). The
+  connection opens at once, so a server that's down fails here.
+*/
+fn on_rabbitmq(url: String) -> queue.Store! {
+  on_rabbitmq_with(url, "")
+}
+
+/*
+  The same, with a prefix for every queue's name: several apps on one
+  virtual host, or tests.
+*/
+fn on_rabbitmq_with(url: String, prefix: String) -> queue.Store! {
+  let conn = rabbitmq.connect(url)?
+  let box: Channel[Ask] = channel()
+  spawn broker(box, conn, prefix)
+  let hub: Channel[Tell] = channel()
+  spawn wake_hub(hub)
+  rabbitmq_store(box, hub)
+}
+
+// What a message's body carries: the queue's fields as JSON.
+type Body {
+  id: Int
+  kind: String
+  payload: String
+  queue: String
+  priority: Int
+  base: Int              // attempts before this message (RabbitMQ counts the rest)
+  max_attempts: Int
+  timeout_ms: Int
+  unique_key: String?
+  trace: String
+  options: String
+  last_error: String
+  not_before: Int        // unix ms: when a delay is over
+}
+
+private fn body_of(j: queue.Job, base: Int, error: String) -> Body {
+  Body(j.id, j.kind, j.payload, j.queue, j.priority, base, j.max_attempts, j.timeout_ms,
+    j.unique_key, j.trace, queue.options_of(j), error, 0)
+}
+
+// The job a body is, at its `attempt`.
+private fn job_of(b: Body, attempt: Int) -> queue.Job {
+  let j = queue.Job(b.id, b.kind, b.payload, b.queue, b.priority, attempt, b.max_attempts,
+    b.timeout_ms, 0, 0, b.unique_key, b.trace, 0, false, [], 0, 0, 0, false, {})
+  queue.with_options(j, b.options)
+}
+
+/*
+  The store's side: each call is a message to the broker process, which
+  owns the connection, its channel and the jobs workers hold. A reserved
+  message belongs to the channel that took it, so one process keeping
+  both means a finish from any worker reaches the right one.
+*/
+private fn rabbitmq_store(box: Channel[Ask], hub: Channel[Tell]) -> queue.Store {
+  queue.Store(
+    "rabbitmq",
+  // push
+    fn(jobs: List[queue.Job]) -> List[Int]! {
+    let reply: Channel[List[Int]!] = channel()
+    box.send(Push(jobs, reply))
+    let ids = reply.receive() ?? Unavailable("queue_rabbitmq: the store is closed")
+    for j in jobs {
+      hub.send(Pushed(j.queue))
+    }
+    ids
+  },
+  // claim
+    fn(name: String, n: Int) -> List[queue.Job]! {
+    let reply: Channel[List[queue.Job]!] = channel()
+    box.send(Claim(name, n, reply))
+    reply.receive() ?? Unavailable("queue_rabbitmq: the store is closed")
+  },
+  // finish
+    fn(j: queue.Job, f: queue.Finish) -> ! {
+    let reply: Channel[Int!] = channel()
+    box.send(Finish(j, f, reply))
+    let _ = reply.receive() ?? Unavailable("queue_rabbitmq: the store is closed")
+  },
+  // touch: RabbitMQ keeps no progress, but the job's time starts again,
+  // as a worker still at it.
+    fn(id: Int, _progress: String) -> ! {
+    let reply: Channel[Int!] = channel()
+    box.send(Touch(id, reply))
+    let _ = reply.receive() ?? Unavailable("queue_rabbitmq: the store is closed")
+  },
+  // find
+    fn(_id: Int) -> queue.Stored?! {
+    Unavailable("queue_rabbitmq: RabbitMQ can't look a job up by the queue's id; queue.counts gives how many wait")
+  },
+  // list
+    fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
+    Unavailable("queue_rabbitmq: RabbitMQ can't list jobs; queue.counts gives how many wait")
+  },
+  // change
+    fn(_id: Int, _what: String) -> Bool! {
+    Unavailable("queue_rabbitmq: RabbitMQ can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait in the queue <queue>.dead")
+  },
+  // clear: empties a queue's waiting jobs (state "ready", with its wait
+  // queues), its dead ones ("dead"), or both ("")
+    fn(name: String, state: String) -> Int! {
+    let reply: Channel[Int!] = channel()
+    box.send(Clear(name, state, reply))
+    reply.receive() ?? Unavailable("queue_rabbitmq: the store is closed")
+  },
+  // counts: from the queues this store has used
+    fn() -> Map[String, Int]! {
+    let reply: Channel[Map[String, Int]!] = channel()
+    box.send(Counts(reply))
+    reply.receive() ?? Unavailable("queue_rabbitmq: the store is closed")
+  },
+  /*
+      rescue: a job held past its time limit (and `grace` more) is given
+      back, its try counted: the worker holding it stopped, or is stuck. A
+      program that stops gives its jobs back by itself (its channel closes).
+    */
+    fn(grace: Int) -> Int! {
+    let reply: Channel[Int!] = channel()
+    box.send(Rescue(grace, reply))
+    reply.receive() ?? Unavailable("queue_rabbitmq: the store is closed")
+  },
+  // prune: finished jobs aren't kept
+    fn(_ms: Int) -> Int! { 0 },
+  // wake: this program's workers, told by its pushes; workers in other
+  // programs look on their timer
+    fn(names: List[String]) -> queue.Wake?! {
+    let ch: Channel[String] = channel()
+    let id = crypto.random_bytes(6).hex()
+    hub.send(Watch(id, names, ch))
+    queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
+  },
+    none,
+    fn() {
+    box.send(Stop)
+    hub.send(Quit)
+  },
+  )
+}
+
+// A job's id: random, positive, and safe as a JSON number everywhere.
+private fn new_id() -> Int {
+  let b = crypto.random_bytes(6)
+  var n = 0
+  for i in 0..6 {
+    n = n * 256 + b.byte(i)
+  }
+  n + 1
+}
+
+// ================================================================ the broker process
+
+enum Ask {
+  Push(jobs: List[queue.Job], reply: Channel[List[Int]!])
+  Claim(name: String, n: Int, reply: Channel[List[queue.Job]!])
+  Finish(job: queue.Job, f: queue.Finish, reply: Channel[Int!])
+  Touch(id: Int, reply: Channel[Int!])
+  Rescue(grace: Int, reply: Channel[Int!])
+  Clear(name: String, state: String, reply: Channel[Int!])
+  Counts(reply: Channel[Map[String, Int]!])
+  Stop
+}
+
+// A job a worker holds: its message, and when its time is up (the
+// monotonic clock's milliseconds).
+type Held {
+  d: rabbitmq.Delivery
+  body: Body
+  queue: String
+  timeout_ms: Int
+  until_ms: Int
+}
+
+// What the broker process keeps between asks.
+type State {
+  conn: rabbitmq.Conn
+  // Opened before each ask when there's none (at the start, and after a
+  // failure closed the last one).
+  ch: rabbitmq.Ch?
+  prefix: String
+
+  // The queues declared, by the queue's name: what counts and clear
+  // cover. A wait queue is in `waits` once declared.
+  queues: Map[String, Bool]
+  waits: Map[String, Bool]
+
+  held: Map[Int, Held]
+
+  // Closed by the store's close: every later ask is answered Unavailable.
+  stopped: Bool
+}
+
+private fn broker(box: Channel[Ask], conn: rabbitmq.Conn, prefix: String) {
+  var st = State(conn, none, prefix, {}, {}, {}, false)
+  for a in box {
+    // Closed: callers still asking are told, not left waiting.
+    if st.stopped {
+      refuse(a, closed_error())
+      continue
+    }
+
+    // A channel to work on, in confirm mode: RabbitMQ answers each publish
+    // once it has the message.
+    let has_channel = match st.ch {
+      some(_) -> true
+      none -> false
+    }
+    if not has_channel {
+      match confirming(st.conn) {
+        ok(c) -> st.ch = c
+        err(e) -> {
+          refuse(a, e)
+          continue
+        }
+      }
+    }
+
+    // A failure goes to the caller, and the channel is renewed if the
+    // server closed it.
+    match serve(st, a) {
+      ok(next) -> st = next
+      err(e) -> {
+        st = after(st, e)
+        refuse(a, e)
+      }
+    }
+  }
+}
+
+// Does what's asked, and answers it; a failure is given back instead.
+private fn serve(st: State, a: Ask) -> State! {
+  match a {
+    Push(jobs, reply) -> {
+      let done = push(st, jobs)?
+      reply.send(done.ids)
+      return done.st
+    }
+    Claim(name, n, reply) -> {
+      let done = claim(st, name, n)?
+      reply.send(done.jobs)
+      return done.st
+    }
+    Finish(j, f, reply) -> {
+      let next = finish(st, j, f)?
+      reply.send(0)
+      return next
+    }
+    Touch(id, reply) -> {
+      var next = st
+      match st.held[id] {
+        some(h) -> {
+          var again = h
+          again.until_ms = time.now_ms() + h.timeout_ms
+          next.held[id] = again
+        }
+        none -> {}
+      }
+      reply.send(0)
+      return next
+    }
+    Rescue(grace, reply) -> {
+      let done = rescue(st, grace)?
+      reply.send(done.n)
+      return done.st
+    }
+    Clear(name, state, reply) -> {
+      let done = clear(st, name, state)?
+      reply.send(done.n)
+      return done.st
+    }
+    Counts(reply) -> {
+      reply.send(counts(st)?)
+      return st
+    }
+    Stop -> {
+      st.conn.close()
+      var next = st
+      next.stopped = true
+      return next
+    }
+  }
+}
+
+// The failure a closed store answers with, as a value to send.
+private fn closed_error() -> Error {
+  var out: Error? = none
+  store_closed() catch e { out = e }
+  out ?? panic("queue_rabbitmq: no failure")
+}
+
+private fn store_closed() -> ! {
+  Unavailable("queue_rabbitmq: the store is closed")
+}
+
+// Answers an ask with a failure.
+private fn refuse(a: Ask, e: Error) {
+  match a {
+    Push(_, reply) -> reply.send(e)
+    Claim(_, _, reply) -> reply.send(e)
+    Finish(_, _, reply) -> reply.send(e)
+    Touch(_, reply) -> reply.send(e)
+    Rescue(_, reply) -> reply.send(e)
+    Clear(_, _, reply) -> reply.send(e)
+    Counts(reply) -> reply.send(e)
+    Stop -> {}
+  }
+}
+
+private fn confirming(conn: rabbitmq.Conn) -> rabbitmq.Ch! {
+  let c = conn.channel()?
+  c.confirm()?
+  c
+}
+
+// The channel opened for this ask.
+private fn chan(st: State) -> rabbitmq.Ch {
+  st.ch ?? panic("the broker opens a channel before each ask")
+}
+
+/*
+  After a failure from the server (a refusal closes the channel; so does
+  a lost connection), the channel is closed and a new one opened: the
+  messages workers held on the old one went back to their queues, so those
+  jobs are let go. A mistake found before asking the server (Invalid)
+  changes nothing. The next ask opens the new channel.
+*/
+private fn after(st: State, e: Error) -> State {
+  match e.kind {
+    Invalid -> return st
+    _ -> {}
+  }
+  chan(st).close()
+  var next = st
+  next.held = {}
+  next.ch = none
+  next
+}
+
+// ---------------------------------------------------------------- queues
+
+// The RabbitMQ queue of a queue's name.
+private fn main_queue(st: State, name: String) -> String {
+  "{st.prefix}{name}"
+}
+
+/*
+  Declares a queue's main and dead queues, once: quorum queues (replicated,
+  on disk), with no limit on deliveries (this store counts tries itself).
+*/
+private fn declared(st: State, name: String) -> State! {
+  if st.queues[name] ?? false {
+    return st
+  }
+  let q = main_queue(st, name)
+  let settings = rabbitmq.queue().durable().quorum().delivery_limit(-1)
+  let _ = chan(st).declare_queue(q, settings)?
+  let _ = chan(st).declare_queue("{q}.dead", settings)?
+  var next = st
+  next.queues[name] = true
+  next
+}
+
+/*
+  The lengths wait queues have, in seconds. Every message in one waits as
+  long, so they leave in the order they came: a short delay never waits
+  behind a long one. A delay is split into these (the longest that fits);
+  the rest is waited in another round when the message comes back early.
+*/
+let WAITS = [86_400, 21_600, 3_600, 900, 300, 60, 30, 10, 5, 2, 1]
+
+// The wait queue for `ms` more milliseconds: the longest that's not longer
+// (the shortest for less than a second).
+private fn wait_for(ms: Int) -> Int {
+  for w in WAITS {
+    if w * 1000 <= ms {
+      return w
+    }
+  }
+  1
+}
+
+// Declares the wait queue of `seconds` for a queue, once: what expires in
+// it goes back to the queue.
+private fn wait_declared(st: State, name: String, seconds: Int) -> State! {
+  let q = "{main_queue(st, name)}.wait.{seconds}"
+  if st.waits[q] ?? false {
+    return st
+  }
+  let _ = chan(st).declare_queue(q, rabbitmq.queue().durable().message_ttl(seconds * 1000).dead_letters("").dead_letter_key(main_queue(st, name)))?
+  var next = st
+  next.waits[q] = true
+  next
+}
+
+/*
+  Publishes a body to its queue, `wait_ms` from now: at once, or through a
+  wait queue. Waits for RabbitMQ's word that it has it.
+*/
+private fn send(st: State, b: Body, wait_ms: Int) -> State! {
+  var next = declared(st, b.queue)?
+  var body = b
+  var key = main_queue(next, b.queue)
+  if wait_ms > 0 {
+    body.not_before = time.now().unix_ms() + wait_ms
+    let w = wait_for(wait_ms)
+    next = wait_declared(next, b.queue, w)?
+    key = "{key}.wait.{w}"
+  } else {
+    body.not_before = 0
+  }
+
+  // Quorum queues have two priorities: 0 goes first, the rest after.
+  let m = rabbitmq.message(json.encode(body)).content_type("application/json").persistent().priority(if b.priority <= 0 { 5 } else { 0 })
+  chan(next).publish_confirmed("", key, m)?
+  next
+}
+
+private fn send_dead(st: State, b: Body) -> State! {
+  let next = declared(st, b.queue)?
+  let m = rabbitmq.message(json.encode(b)).content_type("application/json").persistent()
+  chan(next).publish_confirmed("", "{main_queue(next, b.queue)}.dead", m)?
+  next
+}
+
+// ---------------------------------------------------------------- the asks
+
+type PushDone {
+  st: State
+  ids: List[Int]
+}
+
+private fn push(st: State, jobs: List[queue.Job]) -> PushDone! {
+  var next = st
+  var ids: List[Int] = []
+  for j in jobs {
+    var out = j
+    out.id = new_id()
+    let wait = if j.at_ms > 0 { j.at_ms - time.now().unix_ms() } else { j.delay_ms }
+    next = send(next, body_of(out, 0, ""), wait)?
+    ids.push(out.id)
+  }
+  PushDone(next, ids)
+}
+
+type Claimed {
+  st: State
+  jobs: List[queue.Job]
+}
+
+/*
+  Takes up to `n` jobs that are ready now. A job's attempt is the attempts
+  its body carries, plus one, plus RabbitMQ's x-delivery-count: the times
+  its message came back because a channel closed with it (a program that
+  stopped). One past its tries that way goes to the dead queue; one back
+  early from a wait queue waits again; a body that isn't a job goes to the
+  dead queue as it is.
+*/
+private fn claim(st: State, name: String, n: Int) -> Claimed! {
+  var next = declared(st, name)?
+  let q = main_queue(next, name)
+  var out: List[queue.Job] = []
+  while out.len() < n {
+    let got = chan(next).get(q, false)?
+    let d = match got {
+      some(v) -> v
+      none -> break
+    }
+    let parsed: Body? = json.decode(d.text())
+    match parsed {
+      none -> {
+        chan(next).publish_confirmed("", "{q}.dead", rabbitmq.message_bytes(d.body).persistent())?
+        d.ack()?
+      }
+      some(b) -> {
+        let now = time.now().unix_ms()
+        let attempt = b.base + 1 + returned_count(d)
+        if b.not_before > now {
+          next = send(next, b, b.not_before - now)?
+          d.ack()?
+        } else if attempt > b.max_attempts {
+          var gone = b
+          gone.base = attempt - 1
+          gone.last_error = "its worker stopped while running it"
+          next = send_dead(next, gone)?
+          d.ack()?
+        } else {
+          let j = job_of(b, attempt)
+          next.held[j.id] = Held(d, b, name, j.timeout_ms, time.now_ms() + j.timeout_ms)
+          out.push(j)
+        }
+      }
+    }
+  }
+  Claimed(next, out)
+}
+
+/*
+  A job finished: done (its message acknowledged), to try again (sent
+  anew with its count, errors and delay, then acknowledged) or dead (sent
+  to the dead queue). A job no longer held (given back by `rescue`) is
+  left as it is: another worker has it.
+*/
+private fn finish(st: State, j: queue.Job, f: queue.Finish) -> State! {
+  let h = match st.held[j.id] {
+    some(v) -> v
+    none -> return st
+  }
+  var next = st
+  if f.state == "ready" {
+    var again = j
+    again.exceptions = f.errors
+    let base = if f.counted { j.attempt } else { j.attempt - 1 }
+    next = send(next, body_of(again, base, f.error), f.retry_in_ms)?
+  } else if f.state == "dead" {
+    var dead = j
+    dead.exceptions = f.errors
+    next = send_dead(next, body_of(dead, j.attempt, f.error))?
+  }
+  h.d.ack()?
+  let _ = next.held.remove(j.id)
+  next
+}
+
+type Done {
+  st: State
+  n: Int
+}
+
+// Gives back the jobs held past their time (and `grace` more), their try
+// counted: sent anew with the count, then acknowledged.
+private fn rescue(st: State, grace: Int) -> Done! {
+  var next = st
+  var n = 0
+  let now = time.now_ms()
+  for id in st.held.keys() {
+    let h = st.held[id] ?? panic("held")
+    if now > h.until_ms + grace {
+      var again = h.body
+      again.base = h.body.base + 1 + returned_count(h.d)
+      next = send(next, again, 0)?
+      h.d.ack()?
+      let _ = next.held.remove(id)
+      n += 1
+    }
+  }
+  Done(next, n)
+}
+
+private fn returned_count(d: rabbitmq.Delivery) -> Int {
+  match d.header("x-delivery-count") {
+    some(v) -> v.int() ?? 0
+    none -> 0
+  }
+}
+
+// Purges a queue's waiting jobs (and its wait queues), its dead ones, or
+// both: the queue named, or every queue this store has used.
+private fn clear(st: State, name: String, state: String) -> Done! {
+  var next = st
+  var names: List[String] = []
+  if name != "" {
+    next = declared(next, name)?
+    names.push(name)
+  } else {
+    names = st.queues.keys()
+  }
+  var n = 0
+  for q in names {
+    let main = main_queue(next, q)
+    if state == "" or state == "ready" {
+      n += chan(next).purge_queue(main)?
+      for w in next.waits.keys() {
+        if w.starts_with("{main}.wait.") {
+          n += chan(next).purge_queue(w)?
+        }
+      }
+    }
+    if state == "" or state == "dead" {
+      n += chan(next).purge_queue("{main}.dead")?
+    }
+  }
+  Done(next, n)
+}
+
+// Each queue this store has used: ready (and waiting), held by this
+// program's workers, and dead.
+private fn counts(st: State) -> Map[String, Int]! {
+  var out: Map[String, Int] = {}
+  for q in st.queues.keys() {
+    let main = main_queue(st, q)
+    var ready = chan(st).inspect_queue(main)?.messages
+    for w in st.waits.keys() {
+      if w.starts_with("{main}.wait.") {
+        ready += chan(st).inspect_queue(w)?.messages
+      }
+    }
+    out = add_count(out, "{q}/ready", ready)
+    out = add_count(out, "{q}/dead", chan(st).inspect_queue("{main}.dead")?.messages)
+  }
+  for id in st.held.keys() {
+    let h = st.held[id] ?? panic("held")
+    out = add_count(out, "{h.queue}/running", 1)
+  }
+  out
+}
+
+// `counts` with `n` more under `key` (left out while 0).
+private fn add_count(counts: Map[String, Int], key: String, n: Int) -> Map[String, Int] {
+  var out = counts
+  if n > 0 {
+    out[key] = (out[key] ?? 0) + n
+  }
+  out
+}
+
+// ================================================================ waking workers in this program
+
+enum Tell {
+  Watch(id: String, names: List[String], ch: Channel[String])
+  Unwatch(id: String)
+  Pushed(queue: String)
+  Quit
+}
+
+type Watcher {
+  id: String
+  names: List[String]
+  ch: Channel[String]
+}
+
+// The workers waiting on a store, told of each job pushed to their queues.
+private fn wake_hub(box: Channel[Tell]) {
+  var watching: List[Watcher] = []
+  for a in box {
+    match a {
+      Watch(id, names, ch) -> watching.push(Watcher(id, names, ch))
+      Unwatch(id) -> {
+        var kept: List[Watcher] = []
+        for w in watching {
+          if w.id == id {
+            w.ch.close()
+          } else {
+            kept.push(w)
+          }
+        }
+        watching = kept
+      }
+      Pushed(q) -> {
+        for w in watching {
+          if queue.listed(w.names, q) {
+            w.ch.send(q)
+          }
+        }
+      }
+      Quit -> {
+        for w in watching {
+          w.ch.close()
+        }
+        return
+      }
+    }
+  }
+}

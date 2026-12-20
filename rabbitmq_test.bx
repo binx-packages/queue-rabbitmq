@@ -1,0 +1,426 @@
+/*
+  The RabbitMQ store against a real server (./test.sh starts it): the
+  checks every broker store passes, workers of two stores sharing jobs, a
+  worker woken at once, counting and clearing, delays through the wait
+  queues, a program that stops with jobs in hand, odd messages, refusals,
+  and a connection the server closes. Each test has its own prefix, so
+  they run at the same time.
+*/
+
+import http
+import json
+import queue
+import queue_rabbitmq
+import rabbitmq
+import time
+
+let URL = "amqp://binx:binx-secret@127.0.0.1:55772/"
+
+fn closed(s: queue.Store) {
+  let close = s.close
+  close()
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unavailable -> "Unavailable"
+    NotFound -> "NotFound"
+    Conflict -> "Conflict"
+    _ -> "other: {e.message}"
+  }
+}
+
+fn done() -> queue.Finish {
+  queue.Finish("done", "", 0, true, 0, "")
+}
+
+// ================================================================ every broker's checks
+
+fn test_the_rabbitmq_store() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "check.")?
+  assert_eq(s.name, "rabbitmq")
+  queue.check_broker(s)?
+  closed(s)
+}
+
+// ================================================================ workers
+
+// Two stores (as two programs would have), three workers each: every job
+// runs once.
+fn test_two_workers_never_run_the_same_job() -> ! {
+  let s1 = queue_rabbitmq.on_rabbitmq_with(URL, "two.")?
+  let s2 = queue_rabbitmq.on_rabbitmq_with(URL, "two.")?
+  let ran: Channel[String] = channel()
+  let record = fn(j: queue.Job) -> ! {
+    ran.send(j.payload)
+  }
+  for i in 0..40 {
+    let _ = queue.push(s1, queue.job("once", "job {i}").tries(1))?
+  }
+  let a = queue.worker(s1).handle("once", record).serve("default", 3).poll_every(20).start()?
+  let b = queue.worker(s2).handle("once", record).serve("default", 3).poll_every(20).start()?
+
+  var seen: Map[String, Int] = {}
+  var twice = 0
+  for _ in 0..40 {
+    let p = ran.receive_within(20_000) ?? panic("a job never ran")
+    if (seen[p] ?? 0) > 0 {
+      twice += 1
+    }
+    seen[p] = 1
+  }
+  a.stop()
+  b.stop()
+  assert_eq(seen.len(), 40)
+  assert_eq(twice, 0)
+  assert_eq(ran.receive_within(500) ?? "nothing more", "nothing more")
+  closed(s1)
+  closed(s2)
+}
+
+// A worker hears of a job pushed through its store at once: with a poll
+// every 60 seconds, it still runs within moments.
+fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "woken.")?
+  let ran: Channel[String] = channel()
+  let r = queue.worker(s).handle("ok", fn(j: queue.Job) -> ! { ran.send(j.payload) }).serve("woken", 1).poll_every(60_000).start()?
+  time.sleep(200)
+  let _ = queue.push(s, queue.job("ok", "now").on_queue("woken"))?
+  assert_eq(ran.receive_within(5_000) ?? "nothing", "now")
+  r.stop()
+  closed(s)
+}
+
+// Asking to wake on queues, then not any more; closing the store tells the
+// workers still waiting.
+fn test_wake_stop_and_close() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "wake.")?
+  let wake = s.wake
+  let first = wake(["a"])? ?? panic("no wake")
+  let second = wake(["b"])? ?? panic("no wake")
+  let stop = first.stop
+  stop()
+  let _ = queue.push(s, queue.job("k", "").on_queue("b"))?
+  assert_eq(second.ch.receive_within(5_000) ?? "nothing", "b")
+  assert_eq(first.ch.receive_within(1_000) ?? "closed", "closed")
+  closed(s)
+  assert_eq(second.ch.receive_within(1_000) ?? "closed", "closed")
+}
+
+// ================================================================ what RabbitMQ keeps
+
+// Counts come from the queues this store used; clear empties a queue (and
+// its wait queues), its dead queue, or both.
+fn test_counts_and_clear() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "counts.")?
+  let _ = queue.push(s, queue.job("k", "1").on_queue("emails"))?
+  let _ = queue.push(s, queue.job("k", "2").on_queue("emails").delay(60_000))?
+  let _ = queue.push(s, queue.job("k", "2b").on_queue("emails").delay(61_000))?
+  let _ = queue.push(s, queue.job("k", "3").on_queue("emails"))?
+  let claim = s.claim
+  let finish = s.finish
+  let taken = claim("emails", 1)?
+  finish(taken[0], queue.Finish("dead", "gone", 0, true, 1, ""))?
+  let running = claim("emails", 1)?
+
+  let c = queue.counts(s)?
+  assert_eq(c["emails/ready"] ?? 0, 2)
+  assert_eq(c["emails/running"] ?? 0, 1)
+  assert_eq(c["emails/dead"] ?? 0, 1)
+
+  assert_eq(queue.clear(s, "emails", "dead")?, 1)
+  assert_eq(queue.clear(s, "", "ready")?, 2)
+  assert_eq(queue.clear(s, "", "")?, 0)
+  assert_eq(queue.clear(s, "fresh", "done")?, 0)
+  let after = queue.counts(s)?
+  assert_eq(after["emails/ready"] ?? 0, 0)
+  assert_eq(after["emails/running"] ?? 0, 1)
+  finish(running[0], done())?
+  closed(s)
+}
+
+// Looking up, listing and changing jobs by id: RabbitMQ can't, and says so.
+fn test_what_rabbitmq_cant_do() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "cant.")?
+  let found = match queue.find(s, 1) {
+    ok(_) -> "found"
+    err(e) -> kind(e)
+  }
+  assert_eq(found, "Unavailable")
+  let listed = match queue.list(s, "ready", "", 10) {
+    ok(_) -> "listed"
+    err(e) -> kind(e)
+  }
+  assert_eq(listed, "Unavailable")
+  let change = s.change
+  let changed = match change(1, "retry") {
+    ok(_) -> "changed"
+    err(e) -> kind(e)
+  }
+  assert_eq(changed, "Unavailable")
+  let prune = s.prune
+  assert_eq(prune(0)?, 0)
+  closed(s)
+}
+
+// Touching a job starts its time again: held past its first limit, it
+// isn't given back. Touching or finishing an id not held does nothing.
+fn test_touch_keeps_a_job() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "touch.")?
+  let _ = queue.push(s, queue.job("k", "long").with_timeout(1_000))?
+  let claim = s.claim
+  let touch = s.touch
+  let finish = s.finish
+  let rescue = s.rescue
+  let j = claim("default", 1)? [0]
+  for _ in 0..4 {
+    time.sleep(600)
+    touch(j.id, "still at it")?
+    assert_eq(rescue(0)?, 0)
+  }
+  touch(123, "not held")?
+  finish(j, done())?
+  finish(j, done())?
+  assert_eq(claim("default", 1)?.len(), 0)
+  closed(s)
+}
+
+// A job held past its tries (its workers kept getting stuck) goes to the
+// dead queue.
+fn test_a_job_given_back_past_its_tries() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "tries.")?
+  let _ = queue.push(s, queue.job("k", "stuck").tries(1).with_timeout(200))?
+  let claim = s.claim
+  let rescue = s.rescue
+  assert_eq(claim("default", 1)?.len(), 1)
+  time.sleep(400)
+  assert_eq(rescue(0)?, 1)
+  assert_eq(claim("default", 1)?.len(), 0)
+  assert_eq((queue.counts(s)?)["default/dead"] ?? 0, 1)
+  closed(s)
+}
+
+// A program that stops with a job in hand: RabbitMQ gives the job back when
+// its connection closes, and the try counts.
+fn test_a_program_that_stops_with_a_job() -> ! {
+  let s1 = queue_rabbitmq.on_rabbitmq_with(URL, "stops.")?
+  let _ = queue.push(s1, queue.job("k", "half done"))?
+  let claim1 = s1.claim
+  assert_eq(claim1("default", 1)? [0].attempt, 1)
+  closed(s1)
+
+  let s2 = queue_rabbitmq.on_rabbitmq_with(URL, "stops.")?
+  let claim2 = s2.claim
+  let finish2 = s2.finish
+  var got: List[queue.Job] = []
+  for _ in 0..50 {
+    got = claim2("default", 1)?
+    if got.len() > 0 {
+      break
+    }
+    time.sleep(100)
+  }
+  assert_eq(got[0].payload, "half done")
+  assert_eq(got[0].attempt, 2)
+  finish2(got[0], done())?
+  closed(s2)
+}
+
+// A delay longer than one wait queue: it waits in the longest that fits,
+// then again for the rest.
+fn test_a_delay_in_two_rounds() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "rounds.")?
+  let started = time.now_ms()
+  let _ = queue.push(s, queue.job("k", "later").delay(2_500))?
+  let claim = s.claim
+  let finish = s.finish
+  var got: List[queue.Job] = []
+  while got.len() == 0 and time.now_ms() - started < 10_000 {
+    got = claim("default", 1)?
+    time.sleep(50)
+  }
+  assert(time.now_ms() - started >= 2_400, "it waited its delay")
+  assert_eq(got[0].payload, "later")
+  finish(got[0], done())?
+
+  // A time far ahead: in the longest wait queue (a day).
+  let _ = queue.push(s, queue.job("k", "next week").at(time.now().add_days(7)))?
+  assert_eq((queue.counts(s)?)["default/ready"] ?? 0, 1)
+  assert_eq(queue.clear(s, "default", "ready")?, 1)
+  closed(s)
+}
+
+// A message that isn't a job (published by another program) goes to the
+// dead queue as it is.
+fn test_a_body_that_isnt_a_job() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "odd.")?
+  let claim = s.claim
+  assert_eq(claim("default", 1)?.len(), 0)
+
+  let c = rabbitmq.connect(URL)?
+  let ch = c.channel()?
+  ch.publish_confirmed("", "odd.default", rabbitmq.message("not json"))?
+  assert_eq(claim("default", 5)?.len(), 0)
+  let dead = ch.get("odd.default.dead", true)? ?? panic("nothing in the dead queue")
+  assert_eq(dead.text(), "not json")
+  c.close()
+  closed(s)
+}
+
+// A queue name RabbitMQ can't take (more than 255 bytes): refused before
+// asking, and the store carries on.
+fn test_a_queue_name_too_long() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "long.")?
+  var name = ""
+  for _ in 0..30 {
+    name = "{name}montreal-"
+  }
+  let got = match queue.push(s, queue.job("k", "").on_queue(name)) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Invalid")
+  let _ = queue.push(s, queue.job("k", ""))?
+  assert_eq(queue.clear(s, "default", "")?, 1)
+  closed(s)
+}
+
+// A queue that already exists with other settings: RabbitMQ refuses (and
+// closes the channel); the store opens a new one and carries on.
+fn test_a_queue_rabbitmq_refuses() -> ! {
+  let c = rabbitmq.connect(URL)?
+  let ch = c.channel()?
+  let _ = ch.declare_queue("refused.taken", rabbitmq.queue().durable())?
+
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "refused.")?
+  let got = match queue.push(s, queue.job("k", "").on_queue("taken")) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert(got != "pushed", "RabbitMQ refuses: {got}")
+  let _ = queue.push(s, queue.job("k", "").on_queue("free"))?
+  assert_eq(queue.clear(s, "free", "")?, 1)
+  let _ = ch.delete_queue("refused.taken", false, false)?
+  c.close()
+  closed(s)
+}
+
+fn test_a_server_that_is_down() {
+  let got = match queue_rabbitmq.on_rabbitmq("amqp://binx:binx-secret@127.0.0.1:1/") {
+    ok(s) -> {
+      closed(s)
+      "connected"
+    }
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Unavailable")
+}
+
+// ================================================================ the connection
+
+type Listed {
+  name: String
+  user_provided_name: String?
+}
+
+fn admin() -> http.Pending {
+  http.request().with_basic_auth("binx", "binx-secret").timeout(10_000)
+}
+
+// Closes the connection named `name` through the management API, as an
+// operator (or a restarting server) would.
+fn drop_connection(name: String) -> ! {
+  for _ in 0..150 {
+    let r = admin().get("http://127.0.0.1:55773/api/connections?columns=name,user_provided_name")?
+    let listed: List[Listed]? = json.decode(r.body)
+    for c in listed ?? [] {
+      if (c.user_provided_name ?? "") == name {
+        let _ = admin().delete("http://127.0.0.1:55773/api/connections/{http.url_encode(c.name)}")?
+        return
+      }
+    }
+    time.sleep(100)
+  }
+  panic("the management API never listed the connection {name}")
+}
+
+// The server closes the store's connection: every call says so (none
+// waits), and closing the store still works.
+fn test_a_connection_the_server_closes() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with("{URL}?connection_name=queue-dropped", "dropped.")?
+  let _ = queue.push(s, queue.job("k", "held"))?
+  let claim = s.claim
+  let _ = claim("default", 1)?
+  drop_connection("queue-dropped")?
+  time.sleep(500)
+
+  let pushed = match queue.push(s, queue.job("k", "")) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert(pushed != "pushed", "the push fails: {pushed}")
+  let again = match queue.push(s, queue.job("k", "")) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert(again != "pushed", "and the next: {again}")
+  closed(s)
+
+  // The job held went back to its queue, its try counted.
+  let s2 = queue_rabbitmq.on_rabbitmq_with(URL, "dropped.")?
+  let claim2 = s2.claim
+  let got = claim2("default", 1)?
+  assert_eq(got[0].attempt, 2)
+  assert_eq(queue.clear(s2, "", "")?, 0)
+  let finish2 = s2.finish
+  finish2(got[0], done())?
+  closed(s2)
+}
+
+// A store that's closed answers everything with Unavailable.
+fn test_a_closed_store() -> ! {
+  let s = queue_rabbitmq.on_rabbitmq_with(URL, "closed.")?
+  closed(s)
+  var said: List[String] = []
+  let claim = s.claim
+  let finish = s.finish
+  let touch = s.touch
+  let rescue = s.rescue
+  said.push(said_int(queue.push(s, queue.job("k", ""))))
+  said.push(said_jobs(claim("default", 1)))
+  said.push(said_unit(finish(queue.job("k", ""), done())))
+  said.push(said_unit(touch(1, "")))
+  said.push(said_int(rescue(0)))
+  said.push(said_int(queue.clear(s, "", "")))
+  said.push(said_counts(queue.counts(s)))
+  assert_eq(said.join(","), "Unavailable,Unavailable,Unavailable,Unavailable,Unavailable,Unavailable,Unavailable")
+}
+
+fn said_jobs(r: List[queue.Job]!) -> String {
+  match r {
+    ok(_) -> "ok"
+    err(e) -> kind(e)
+  }
+}
+
+fn said_unit(r: !) -> String {
+  match r {
+    ok -> "ok"
+    err(e) -> kind(e)
+  }
+}
+
+fn said_int(r: Int!) -> String {
+  match r {
+    ok(_) -> "ok"
+    err(e) -> kind(e)
+  }
+}
+
+fn said_counts(r: Map[String, Int]!) -> String {
+  match r {
+    ok(_) -> "ok"
+    err(e) -> kind(e)
+  }
+}

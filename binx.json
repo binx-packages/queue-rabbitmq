@@ -1,0 +1,8 @@
+{
+  "name": "queue_rabbitmq",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "queue": "github.com/binx-packages/queue@main",
+    "rabbitmq": "github.com/binx-packages/rabbitmq@main"
+  }
+}

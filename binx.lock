@@ -1,0 +1,20 @@
+{
+  "comment": "Written by binx: the exact version of every package. Commit it.",
+  "packages": {
+    "github.com/binx-packages/postgres": {
+      "version": "main",
+      "commit": "c8194025c02d114ffd4be1ad1c880419177f3fea",
+      "sha256": "241fc7d84c18a3b04e4f4cba5f180f246e300ed436a21ed23a90ac326c2df822"
+    },
+    "github.com/binx-packages/queue": {
+      "version": "main",
+      "commit": "804128d08ed90738597e809289a44f441b5b92c5",
+      "sha256": "9469438ffadc1954a3c5a64d40aae9eaddd486a9fb68d61d16968630f310cb6d"
+    },
+    "github.com/binx-packages/rabbitmq": {
+      "version": "main",
+      "commit": "210dbfe9497abfcd2376b458efa57ce581883d23",
+      "sha256": "5284f219b8b96c5f51a8e038458c187f03516ac820b50ce7eaa38dc7c513ef20"
+    }
+  }
+}
