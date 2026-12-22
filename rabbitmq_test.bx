@@ -173,7 +173,7 @@ fn test_touch_keeps_a_job() -> ! {
   let touch = s.touch
   let finish = s.finish
   let rescue = s.rescue
-  let j = claim("default", 1)? [0]
+  let j = claim("default", 1)?[0]
   for _ in 0..4 {
     time.sleep(600)
     touch(j.id, "still at it")?
@@ -207,7 +207,7 @@ fn test_a_program_that_stops_with_a_job() -> ! {
   let s1 = queue_rabbitmq.on_rabbitmq_with(URL, "stops.")?
   let _ = queue.push(s1, queue.job("k", "half done"))?
   let claim1 = s1.claim
-  assert_eq(claim1("default", 1)? [0].attempt, 1)
+  assert_eq(claim1("default", 1)?[0].attempt, 1)
   closed(s1)
 
   let s2 = queue_rabbitmq.on_rabbitmq_with(URL, "stops.")?

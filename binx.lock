@@ -3,17 +3,17 @@
   "packages": {
     "github.com/binx-packages/postgres": {
       "version": "main",
-      "commit": "c8194025c02d114ffd4be1ad1c880419177f3fea",
+      "commit": "61d04753ab7d118e40b197a681ae3fcc0483582f",
       "sha256": "241fc7d84c18a3b04e4f4cba5f180f246e300ed436a21ed23a90ac326c2df822"
     },
     "github.com/binx-packages/queue": {
       "version": "main",
-      "commit": "804128d08ed90738597e809289a44f441b5b92c5",
-      "sha256": "9469438ffadc1954a3c5a64d40aae9eaddd486a9fb68d61d16968630f310cb6d"
+      "commit": "370f23d9ad2cd499851b3dda48f1d05d6a179f95",
+      "sha256": "27b35ba32fb38c7f1652d4cc7e2291203fe72deebbcfb45866e4d54ea6caf249"
     },
     "github.com/binx-packages/rabbitmq": {
       "version": "main",
-      "commit": "210dbfe9497abfcd2376b458efa57ce581883d23",
+      "commit": "96388ec538e53eb8bc2753789eecd0af69f59afc",
       "sha256": "5284f219b8b96c5f51a8e038458c187f03516ac820b50ce7eaa38dc7c513ef20"
     }
   }
