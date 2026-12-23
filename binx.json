@@ -4,5 +4,17 @@
   "dependencies": {
     "queue": "github.com/binx-packages/queue@main",
     "rabbitmq": "github.com/binx-packages/rabbitmq@main"
+  },
+  "permissions": {
+    "postgres": [
+      "network"
+    ],
+    "queue": [
+      "network",
+      "files"
+    ],
+    "rabbitmq": [
+      "network"
+    ]
   }
 }
