@@ -2,19 +2,19 @@
   "comment": "Written by binx: the exact version of every package. Commit it.",
   "packages": {
     "github.com/binx-packages/postgres": {
-      "version": "main",
-      "commit": "dbcbf2d91a24d0be3d3eb297fe735f394258a2ca",
-      "sha256": "8d2ab22bfa35d9b4ed5b4e5d90a3318aea2df0a11bc7baa4e34147765b9a22d5"
+      "version": "v0.1.0",
+      "commit": "b363f2e0ffa725fb1b9febc384b8603c167165e4",
+      "sha256": "cdceca354313d242922d1fa9bbd461345c1c5c0bd5d7bcead156e854c2d0f5e7"
     },
     "github.com/binx-packages/queue": {
-      "version": "main",
-      "commit": "6f893a5dc3ee92db94c0c5c69490c8d2cc4a55a0",
-      "sha256": "65c706aa2fa1e13ec89d548845cee7e86bdb513fdd3d13dff2c9095e1826f547"
+      "version": "v0.1.0",
+      "commit": "f2df27ea7a6d433e1fff8fdccd749d33ab97d0a5",
+      "sha256": "d58f5e757719dd69fdf816b163f807f96166b37eec5f90bc32f96b1405788f2a"
     },
     "github.com/binx-packages/rabbitmq": {
-      "version": "main",
-      "commit": "693f25cc9c8210160aa0892ddd86b5ffdb2defc4",
-      "sha256": "9ced1062ba39d4ace49c539b3c7ac0ed1b4cb787d76bf3274baaabcec95fec3a"
+      "version": "v0.1.0",
+      "commit": "8f4166c5e1c68223bf61fcebdd2adc892e1becc3",
+      "sha256": "bd583d79140d540679602325b3f60b0ad56ee192f7855ba414cb7e8fdfbd90ec"
     }
   }
 }
