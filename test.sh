@@ -5,7 +5,7 @@
 # RabbitMQ 4.4 by default; 4.3 with RABBITMQ_VERSION=4.3 ./test.sh, and
 # both, one after the other, with ./test.sh --all.
 #
-# The server listens on 127.0.0.1:55772 (AMQP) and 127.0.0.1:55773 (the
+# The server listens on 127.0.0.1:25772 (AMQP) and 127.0.0.1:25773 (the
 # management API), with the user binx (tests/data/rabbitmq.conf).
 set -eu
 cd "$(dirname "$0")"
@@ -27,7 +27,7 @@ esac
 
 name=binx-queue-rabbitmq-test
 docker rm -fv "$name" >/dev/null 2>&1 || true
-docker run -d --name "$name" -p 127.0.0.1:55772:5672 -p 127.0.0.1:55773:15672 \
+docker run -d --name "$name" -p 127.0.0.1:25772:5672 -p 127.0.0.1:25773:15672 \
   -v "$PWD/tests/data/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro" \
   -v "$PWD/tests/data/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro" \
   -v "$PWD/tests/data/metrics.conf:/etc/rabbitmq/conf.d/90-binx-metrics.conf:ro" \

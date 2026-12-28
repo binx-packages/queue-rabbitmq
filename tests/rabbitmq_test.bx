@@ -14,7 +14,7 @@ import queue_rabbitmq
 import rabbitmq
 import time
 
-let URL = "amqp://binx:binx-secret@127.0.0.1:55772/"
+let URL = "amqp://binx:binx-secret@127.0.0.1:25772/"
 
 fn closed(s: queue.Store) {
   let close = s.close
@@ -332,11 +332,11 @@ fn admin() -> http.Pending {
 // operator (or a restarting server) would.
 fn drop_connection(name: String) -> ! {
   for _ in 0..150 {
-    let r = admin().get("http://127.0.0.1:55773/api/connections?columns=name,user_provided_name")?
+    let r = admin().get("http://127.0.0.1:25773/api/connections?columns=name,user_provided_name")?
     let listed: List[Listed]? = json.decode(r.body)
     for c in listed ?? [] {
       if (c.user_provided_name ?? "") == name {
-        let _ = admin().delete("http://127.0.0.1:55773/api/connections/{http.url_encode(c.name)}")?
+        let _ = admin().delete("http://127.0.0.1:25773/api/connections/{http.url_encode(c.name)}")?
         return
       }
     }
