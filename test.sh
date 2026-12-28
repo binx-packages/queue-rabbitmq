@@ -6,7 +6,7 @@
 # both, one after the other, with ./test.sh --all.
 #
 # The server listens on 127.0.0.1:55772 (AMQP) and 127.0.0.1:55773 (the
-# management API), with the user binx (testdata/rabbitmq.conf).
+# management API), with the user binx (tests/data/rabbitmq.conf).
 set -eu
 cd "$(dirname "$0")"
 
@@ -28,9 +28,9 @@ esac
 name=binx-queue-rabbitmq-test
 docker rm -fv "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" -p 127.0.0.1:55772:5672 -p 127.0.0.1:55773:15672 \
-  -v "$PWD/testdata/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro" \
-  -v "$PWD/testdata/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro" \
-  -v "$PWD/testdata/metrics.conf:/etc/rabbitmq/conf.d/90-binx-metrics.conf:ro" \
+  -v "$PWD/tests/data/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro" \
+  -v "$PWD/tests/data/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro" \
+  -v "$PWD/tests/data/metrics.conf:/etc/rabbitmq/conf.d/90-binx-metrics.conf:ro" \
   "$image" >/dev/null
 
 # KEEP=1 leaves the server running afterwards, to run single test files.
