@@ -2,8 +2,8 @@
   "name": "queue_rabbitmq",
   "license": "Apache-2.0",
   "dependencies": {
-    "queue": "github.com/binx-packages/queue@0.1.0",
-    "rabbitmq": "github.com/binx-packages/rabbitmq@0.1.0"
+    "queue": "github.com/binx-packages/queue@0.2.0",
+    "rabbitmq": "github.com/binx-packages/rabbitmq@0.2.0"
   },
   "permissions": {
     "postgres": [

@@ -129,10 +129,10 @@ fn test_counts_and_clear() -> ! {
   assert_eq(c["emails/running"] ?? 0, 1)
   assert_eq(c["emails/dead"] ?? 0, 1)
 
-  assert_eq(queue.clear(s, "emails", "dead")?, 1)
-  assert_eq(queue.clear(s, "", "ready")?, 2)
-  assert_eq(queue.clear(s, "", "")?, 0)
-  assert_eq(queue.clear(s, "fresh", "done")?, 0)
+  assert_eq(queue.clear(s, "emails", queue.Dead)?, 1)
+  assert_eq(queue.clear(s, "", queue.Ready)?, 2)
+  assert_eq(queue.clear(s, "", none)?, 0)
+  assert_eq(queue.clear(s, "fresh", queue.Done)?, 0)
   let after = queue.counts(s)?
   assert_eq(after["emails/ready"] ?? 0, 0)
   assert_eq(after["emails/running"] ?? 0, 1)
@@ -148,7 +148,7 @@ fn test_what_rabbitmq_cant_do() -> ! {
     err(e) -> kind(e)
   }
   assert_eq(found, "Unavailable")
-  let listed = match queue.list(s, "ready", "", 10) {
+  let listed = match queue.list(s, queue.Ready, "", 10) {
     ok(_) -> "listed"
     err(e) -> kind(e)
   }
@@ -247,7 +247,7 @@ fn test_a_delay_in_two_rounds() -> ! {
   // A time far ahead: in the longest wait queue (a day).
   let _ = queue.push(s, queue.job("k", "next week").at(time.now().add_days(7)))?
   assert_eq((queue.counts(s)?)["default/ready"] ?? 0, 1)
-  assert_eq(queue.clear(s, "default", "ready")?, 1)
+  assert_eq(queue.clear(s, "default", queue.Ready)?, 1)
   closed(s)
 }
 
@@ -282,7 +282,7 @@ fn test_a_queue_name_too_long() -> ! {
   }
   assert_eq(got, "Invalid")
   let _ = queue.push(s, queue.job("k", ""))?
-  assert_eq(queue.clear(s, "default", "")?, 1)
+  assert_eq(queue.clear(s, "default", none)?, 1)
   closed(s)
 }
 
@@ -300,7 +300,7 @@ fn test_a_queue_rabbitmq_refuses() -> ! {
   }
   assert(got != "pushed", "RabbitMQ refuses: {got}")
   let _ = queue.push(s, queue.job("k", "").on_queue("free"))?
-  assert_eq(queue.clear(s, "free", "")?, 1)
+  assert_eq(queue.clear(s, "free", none)?, 1)
   let _ = ch.delete_queue("refused.taken", false, false)?
   c.close()
   closed(s)
@@ -372,7 +372,7 @@ fn test_a_connection_the_server_closes() -> ! {
   let claim2 = s2.claim
   let got = claim2("default", 1)?
   assert_eq(got[0].attempt, 2)
-  assert_eq(queue.clear(s2, "", "")?, 0)
+  assert_eq(queue.clear(s2, "", none)?, 0)
   let finish2 = s2.finish
   finish2(got[0], done())?
   closed(s2)
@@ -392,7 +392,7 @@ fn test_a_closed_store() -> ! {
   said.push(said_unit(finish(queue.job("k", ""), done())))
   said.push(said_unit(touch(1, "")))
   said.push(said_int(rescue(0)))
-  said.push(said_int(queue.clear(s, "", "")))
+  said.push(said_int(queue.clear(s, "", none)))
   said.push(said_counts(queue.counts(s)))
   assert_eq(said.join(","), "Unavailable,Unavailable,Unavailable,Unavailable,Unavailable,Unavailable,Unavailable")
 }

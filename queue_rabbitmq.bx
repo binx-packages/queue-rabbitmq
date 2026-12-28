@@ -122,16 +122,16 @@ private fn rabbitmq_store(box: Channel[Ask], hub: Channel[Tell]) -> queue.Store 
       Unavailable("queue_rabbitmq: RabbitMQ can't look a job up by the queue's id; queue.counts gives how many wait")
     },
     // list
-    fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
+    fn(_state: queue.State?, _name: String, _n: Int) -> List[queue.Stored]! {
       Unavailable("queue_rabbitmq: RabbitMQ can't list jobs; queue.counts gives how many wait")
     },
     // change
-    fn(_id: Int, _what: String) -> Bool! {
+    fn(_id: Int, _what: queue.Change) -> Bool! {
       Unavailable("queue_rabbitmq: RabbitMQ can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait in the queue <queue>.dead")
     },
     // clear: empties a queue's waiting jobs (state "ready", with its wait
     // queues), its dead ones ("dead"), or both ("")
-    fn(name: String, state: String) -> Int! {
+    fn(name: String, state: queue.State?) -> Int! {
       let reply: Channel[Int!] = channel()
       box.send(Clear(name, state, reply))
       reply.receive() ?? Unavailable("queue_rabbitmq: the store is closed")
@@ -188,7 +188,7 @@ enum Ask {
   Finish(job: queue.Job, f: queue.Finish, reply: Channel[Int!])
   Touch(id: Int, reply: Channel[Int!])
   Rescue(grace: Int, reply: Channel[Int!])
-  Clear(name: String, state: String, reply: Channel[Int!])
+  Clear(name: String, state: queue.State?, reply: Channel[Int!])
   Counts(reply: Channel[Map[String, Int]!])
   Stop
 }
@@ -538,12 +538,12 @@ private fn finish(st: State, j: queue.Job, f: queue.Finish) -> State! {
     none -> return st
   }
   var next = st
-  if f.state == "ready" {
+  if f.state == queue.Ready {
     var again = j
     again.exceptions = f.errors
     let base = if f.counted { j.attempt } else { j.attempt - 1 }
     next = send(next, body_of(again, base, f.error), f.retry_in_ms)?
-  } else if f.state == "dead" {
+  } else if f.state == queue.Dead {
     var dead = j
     dead.exceptions = f.errors
     next = send_dead(next, body_of(dead, j.attempt, f.error))?
@@ -587,7 +587,7 @@ private fn returned_count(d: rabbitmq.Delivery) -> Int {
 
 // Purges a queue's waiting jobs (and its wait queues), its dead ones, or
 // both: the queue named, or every queue this store has used.
-private fn clear(st: State, name: String, state: String) -> Done! {
+private fn clear(st: State, name: String, state: queue.State?) -> Done! {
   var next = st
   var names: List[String] = []
   if name != "" {
@@ -599,7 +599,7 @@ private fn clear(st: State, name: String, state: String) -> Done! {
   var n = 0
   for q in names {
     let main = main_queue(next, q)
-    if state == "" or state == "ready" {
+    if wanted(state, queue.Ready) {
       n += chan(next).purge_queue(main)?
       for w in next.waits.keys() {
         if w.starts_with("{main}.wait.") {
@@ -607,7 +607,7 @@ private fn clear(st: State, name: String, state: String) -> Done! {
         }
       }
     }
-    if state == "" or state == "dead" {
+    if wanted(state, queue.Dead) {
       n += chan(next).purge_queue("{main}.dead")?
     }
   }
@@ -691,5 +691,13 @@ private fn wake_hub(box: Channel[Tell]) {
         return
       }
     }
+  }
+}
+
+// Is it one of the jobs asked for: those in `state`, or any (`none`)?
+private fn wanted(state: queue.State?, one: queue.State) -> Bool {
+  match state {
+    some(s) -> s == one
+    none -> true
   }
 }
