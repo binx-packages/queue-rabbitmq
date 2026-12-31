@@ -2,7 +2,7 @@
   "name": "queue_rabbitmq",
   "license": "Apache-2.0",
   "dependencies": {
-    "queue": "github.com/binx-packages/queue@0.3.0",
+    "queue": "github.com/binx-packages/queue@0.3.4",
     "rabbitmq": "github.com/binx-packages/rabbitmq@0.2.0"
   },
   "permissions": {
