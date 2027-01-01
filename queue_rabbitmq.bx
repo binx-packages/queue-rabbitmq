@@ -44,10 +44,11 @@ fn on_rabbitmq(url: String) -> queue.Store! {
 fn on_rabbitmq_with(url: String, prefix: String) -> queue.Store! {
   let conn = rabbitmq.connect(url)?
   let box: Channel[Ask] = channel()
-  spawn broker(box, conn, prefix)
+  let lost: Channel[queue.Job] = channel()
+  spawn broker(box, State(conn, none, prefix, {}, {}, {}, lost, false))
   let hub: Channel[Tell] = channel()
   spawn wake_hub(hub)
-  rabbitmq_store(box, hub)
+  rabbitmq_store(box, hub, lost)
 }
 
 // What a message's body carries: the queue's fields as JSON.
@@ -85,7 +86,7 @@ private fn job_of(b: Body, attempt: Int) -> queue.Job {
   message belongs to the channel that took it, so one process keeping
   both means a finish from any worker reaches the right one.
 */
-private fn rabbitmq_store(box: Channel[Ask], hub: Channel[Tell]) -> queue.Store {
+private fn rabbitmq_store(box: Channel[Ask], hub: Channel[Tell], lost: Channel[queue.Job]) -> queue.Store {
   queue.Store(
     "rabbitmq",
     // push
@@ -167,7 +168,21 @@ private fn rabbitmq_store(box: Channel[Ask], hub: Channel[Tell]) -> queue.Store 
       box.send(Stop)
       hub.send(Quit)
     },
+    // lost
+    fn() -> List[queue.Job]! { lost_since(lost) },
   )
+}
+
+// The jobs given to the dead ones by a claim since the last time this was
+// asked: a worker sees to what follows them (their sequence, their batch).
+private fn lost_since(lost: Channel[queue.Job]) -> List[queue.Job] {
+  var out: List[queue.Job] = []
+  while true {
+    match lost.receive_within(0).value() {
+      some(j) -> out.push(j)
+      none -> return out
+    }
+  }
 }
 
 // A job's id: random, positive, and safe as a JSON number everywhere.
@@ -218,12 +233,15 @@ type State {
 
   held: Map[Int, Held]
 
+  // Where the jobs that a claim found past their tries are told.
+  lost: Channel[queue.Job]
+
   // Closed by the store's close: every later ask is answered Unavailable.
   stopped: Bool
 }
 
-private fn broker(box: Channel[Ask], conn: rabbitmq.Conn, prefix: String) {
-  var st = State(conn, none, prefix, {}, {}, {}, false)
+private fn broker(box: Channel[Ask], start: State) {
+  var st = start
   for a in box {
     // Closed: callers still asking are told, not left waiting.
     if st.stopped {
@@ -515,6 +533,7 @@ private fn claim(st: State, name: String, n: Int) -> Claimed! {
           gone.last_error = "its worker stopped while running it"
           next = send_dead(next, gone)?
           d.ack()?
+          next.lost.send(job_of(gone, gone.base))
         } else {
           let j = job_of(b, attempt)
           next.held[j.id] = Held(d, b, name, j.timeout_ms, time.now_ms() + j.timeout_ms)

@@ -77,7 +77,7 @@ RabbitMQ keeps messages, not a table of jobs: it can't look one up by the queue'
 | Tried again later | Published again with the new count, errors and delay; then the old one is acknowledged |
 | Failed for good | Published to `<queue>.dead` with its last error |
 | A worker stuck past its time limit | `rescue` (run by workers) publishes the job again, its try counted, and acknowledges the old message |
-| A program that stops with jobs in hand | RabbitMQ gives them back when its connection closes; past their tries, they go to the dead queue |
+| A program that stops with jobs in hand | RabbitMQ gives them back when its connection closes; past their tries, they go to the dead queue, and what waits for them (a sequence, a batch) goes on |
 | A body that isn't a job | Moved to the dead queue as it is |
 
 Finished jobs aren't kept (`prune` has nothing to do).
